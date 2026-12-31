@@ -98,5 +98,5 @@ pvpn-next guest
 Source: [SMH01-MOD-NEXT/ProtonVPN-Next-CLI](https://github.com/SMH01-MOD-NEXT/ProtonVPN-Next-CLI) (fallback: [gitlab.com/vpn-next-group/pvpn-next-cli](https://gitlab.com/vpn-next-group/pvpn-next-cli)). PVPN-Next CLI is an unofficial cross-platform CLI client for PVPN with a custom Go AmneziaWG engine. Licensed GPL-3.0-or-later.
 
 ## 📅 Release Status
-- **⏳ Last Released On**: 2026-12-29 09:57:04 UTC
-- **🔄 Last Run**: 2026-12-31 13:41:02 UTC
+- **⏳ Last Released On**: 2026-12-31 19:42:00 UTC
+- **🔄 Last Run**: 2026-12-31 19:42:00 UTC
