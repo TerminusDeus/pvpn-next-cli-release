@@ -1,295 +1,215 @@
-name: Pale Moon Release
+name: PVPN-Next Nightly Release
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 */6 * * *'
+    - cron: '0 */12 * * *'
+
+permissions:
+  contents: write
 
 jobs:
-  check-and-release:
+  build-and-release:
     runs-on: ubuntu-latest
-    container: ghcr.io/pkgforge-dev/archlinux:latest
-    permissions:
-      contents: write
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - name: Checkout release repo
+        uses: actions/checkout@v4
 
-      - name: Install version check tools
+      - name: Install build dependencies
         run: |
-          pacman -Syu --needed --noconfirm \
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
             curl \
-            gawk \
-            github-cli \
-            jq
+            git \
+            jq \
+            python3 \
+            python3-pip \
+            python3-venv
 
-      - name: Resolve latest Pale Moon version
-        id: version
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          check-latest: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Clone upstream (GitHub primary, GitLab fallback)
+        id: clone
         run: |
           set -euo pipefail
+          PRIMARY_REPO="https://github.com/SMH01-MOD-NEXT/ProtonVPN-Next-CLI.git"
+          FALLBACK_REPO="https://gitlab.com/vpn-next-group/pvpn-next-cli.git"
 
-          REDIRECT_URL="https://www.palemoon.org/download.php?mirror=us&bits=64&type=linuxgtk3"
-          EFFECTIVE_URL=$(curl -fsIL -o /dev/null -w '%{url_effective}' "$REDIRECT_URL" || true)
-          REDIRECT_VERSION=$(echo "$EFFECTIVE_URL" | grep -oE 'palemoon-[0-9]+(\.[0-9]+)+' | head -n 1 | sed 's/^palemoon-//' || true)
-          BREW_VERSION=$(curl -fsSL "https://formulae.brew.sh/api/cask/pale-moon.json" | jq -r '.version // empty' || true)
+          rm -rf upstream
+          # Full clone (no --depth) so release-note commit diffs
+          # (PREV_SHA..HEAD) and git cat-file lookups work; submodules are
+          # fetched recursively with it.
+          if git clone --recurse-submodules "$PRIMARY_REPO" upstream; then
+            SOURCE_USED="$PRIMARY_REPO"
+          else
+            echo "Primary clone failed; falling back to GitLab" >&2
+            git clone --recurse-submodules "$FALLBACK_REPO" upstream
+            SOURCE_USED="$FALLBACK_REPO"
+          fi
+          echo "source_used=${SOURCE_USED}" >> "$GITHUB_OUTPUT"
+          echo "Cloned from: ${SOURCE_USED}"
 
-          LATEST_VERSION="${REDIRECT_VERSION:-$BREW_VERSION}"
-          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "null" ]; then
-            echo "Failed to resolve latest Pale Moon version" >&2
-            exit 1
+      - name: Check for new upstream commits
+        id: check
+        run: |
+          set -euo pipefail
+          cd upstream
+
+          FULL_SHA=$(git rev-parse HEAD)
+          SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          BUILD_DATE=$(date -u +%Y%m%d)
+          BASE_VER=$(grep -m1 '^pkgver=' PKGBUILD | cut -d'=' -f2 | tr -d '[:space:]')
+          BASE_VER="${BASE_VER:-1.1.0}"
+          RELEASE_TAG="v${BASE_VER}-nightly.${BUILD_DATE}+${SHORT_SHA}"
+
+          # Idempotency: skip when the latest published release already covers
+          # this upstream commit. The SHA is stored both in the tag suffix and
+          # in the release body ("Upstream Commit: <FULL_SHA>").
+          PREV_SHA=""
+          PREV_BODY=$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+          PREV_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)
+          PREV_SHA=$(printf '%s\n%s' "$PREV_BODY" "$PREV_TAG" | grep -oE 'Upstream Commit: [0-9a-f]{7,40}|\+[0-9a-f]{7,40}$' | grep -oE '[0-9a-f]{7,40}' | head -n 1 || true)
+          if [ -z "$PREV_SHA" ]; then
+            LATEST_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)
+            PREV_SHA=$(printf '%s' "$LATEST_TAG" | grep -oE '\+[0-9a-f]{7,40}$' | tr -d '+' || true)
           fi
 
-          EXPECTED_FILE="palemoon-${LATEST_VERSION}.linux-x86_64-gtk3.tar.xz"
-          if echo "$EFFECTIVE_URL" | grep -q "${EXPECTED_FILE}$"; then
-            DL="$EFFECTIVE_URL"
+          if [ -n "$PREV_SHA" ] && { [ "$PREV_SHA" = "$SHORT_SHA" ] || [[ "$FULL_SHA" == "$PREV_SHA"* ]]; }; then
+            echo "Upstream HEAD (${SHORT_SHA}) already published; skipping build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
-            DL="https://rm-us.palemoon.org/release/${EXPECTED_FILE}"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Commit summary for the release notes.
+          if [ -n "$PREV_SHA" ] && git cat-file -e "${PREV_SHA}^{commit}" 2>/dev/null; then
+            COMMIT_SUMMARY=$(git log --no-merges --pretty=format:'- %h %s (%an)' "${PREV_SHA}..HEAD")
+            [ -n "$COMMIT_SUMMARY" ] || COMMIT_SUMMARY="- No new commits since ${PREV_SHA}."
+          else
+            COMMIT_SUMMARY=$(git log -n 15 --no-merges --pretty=format:'- %h %s (%an)')
+            [ -n "$COMMIT_SUMMARY" ] || COMMIT_SUMMARY="- No commits found."
           fi
 
           {
-            echo "version=${LATEST_VERSION}"
-            echo "dl=${DL}"
+            echo "full_sha=${FULL_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "base_ver=${BASE_VER}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "commit_summary<<EOF_SUMMARY"
+            printf '%s\n' "$COMMIT_SUMMARY"
+            echo "EOF_SUMMARY"
           } >> "$GITHUB_OUTPUT"
-          echo "Detected Pale Moon version: ${LATEST_VERSION}"
-          echo "Download URL: ${DL}"
 
-      - name: Check if release already exists
-        id: check-release
+          echo "Release tag: ${RELEASE_TAG}"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release v${VERSION} already exists. Skipping download and build."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify download headers
-        id: verify
-        if: steps.check-release.outputs.exists == 'false'
-        env:
-          DL: ${{ steps.version.outputs.dl }}
+      - name: Build standalone pvpn-next binary
+        if: steps.check.outputs.skip != 'true'
+        id: build
         run: |
           set -euo pipefail
+          cd upstream
 
-          http_code=$(curl -fsIL -o /dev/null -w '%{http_code}' "$DL")
-          content_type=$(curl -fsIL "$DL" | gawk -v IGNORECASE=1 '/^content-type:/ {sub("\r$", "", $2); print tolower($2)}' | tail -n1)
-          dl_size=$(curl -fsIL "$DL" | gawk -v IGNORECASE=1 '/^Content-Length/ {sub("\r$", "", $2); print $2}' | tail -n1 | numfmt --to=iec | sed 's/^0*//')
+          # Compile the Go engine (pvpn-engine, Throne overlay) and ciadpi.
+          git submodule update --init --depth 50 third_party/Throne third_party/byedpi
+          GOOS=linux GOARCH=amd64 bash scripts/engine-go.sh build engine/pvpn-engine
+          bash scripts/byedpi.sh build engine/ciadpi
+          file engine/pvpn-engine engine/ciadpi
+          test -x engine/pvpn-engine
+          test -x engine/ciadpi
 
-          if [ "$http_code" != "200" ]; then
-            echo "Unexpected HTTP status ${http_code} for ${DL}" >&2
-            exit 1
-          fi
-          case "$content_type" in
-            text/html*|"")
-              echo "Unexpected Content-Type '${content_type}' for ${DL}" >&2
-              exit 1
-              ;;
-          esac
+          # Bundle the Python CLI + engine into a single standalone ELF.
+          python3 -m venv .venv
+          ./.venv/bin/python -m ensurepip --upgrade
+          ./.venv/bin/python -m pip install --upgrade pip
+          ./.venv/bin/python -m pip install pyinstaller
+          ./.venv/bin/python -m pip install -r requirements.txt
+          ./.venv/bin/python -m PyInstaller \
+            --noconfirm --clean --onefile \
+            --name pvpn-next-linux-x86_64 \
+            --add-data "engine/pvpn-engine:engine" \
+            --add-data "engine/ciadpi:engine" \
+            --add-data "engine/ciadpi.LICENSE:engine" \
+            --collect-submodules pvpn_cli.split \
+            pvpn-next
 
-          {
-            echo "dl_size=${dl_size}"
-          } >> "$GITHUB_OUTPUT"
-          echo "HTTP ${http_code}, Content-Type: ${content_type}, Size: ${dl_size}"
+          BIN="dist/pvpn-next-linux-x86_64"
+          test -f "$BIN"
+          file "$BIN"
+          chmod +x "$BIN"
 
-      - name: Set up AnyLinux packaging environment
-        if: steps.check-release.outputs.exists == 'false'
-        uses: pkgforge-dev/anylinux-setup-action@v7
+          # Smoke test: --help must exit cleanly. Run under a pseudo-TTY
+          # (script -qec) because the entrypoint re-execs into a terminal
+          # emulator and exits early when stdin is not a TTY.
+          script -qec "\"$BIN\" --help" /dev/null >/dev/null
 
-      - name: Install Pale Moon build dependencies
-        if: steps.check-release.outputs.exists == 'false'
-        run: |
-          set -euo pipefail
-
-          pacman -Syu --needed --noconfirm \
-            alsa-lib \
-            dbus \
-            libice \
-            libsm \
-            libx11 \
-            libxcb \
-            libxcomposite \
-            libxcursor \
-            libxdamage \
-            libxext \
-            libxfixes \
-            libxi \
-            libxinerama \
-            libxkbcommon \
-            libxkbcommon-x11 \
-            libxrender \
-            libxt \
-            libxtst
-
-          # Install debloated runtime packages last (gtk3-mini, glycin-mini,
-          # mesa-nano, etc.) so quick-sharun does not bundle libgallium+LLVM.
-          get-debloated-pkgs --add-common --prefer-nano
-
-      - name: Build Pale Moon AnyLinux AppImage and tarball
-        id: package
-        if: steps.check-release.outputs.exists == 'false'
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          DL: ${{ steps.version.outputs.dl }}
-        run: |
-          set -euo pipefail
-
-          ARCHIVE="palemoon-${VERSION}.linux-x86_64-gtk3.tar.xz"
-          curl -fL --retry 3 -o "$ARCHIVE" "$DL"
-
-          rm -rf ./palemoon /opt/palemoon ./AppDir ./dist
-          tar -xJf "$ARCHIVE"
-          test -x ./palemoon/palemoon
-
-          # Stage the complete Pale Moon tree in both /opt/palemoon (for
-          # dependency deployment) and AppDir/bin (so Palemoon's dlopen()
-          # finds libxul.so, sibling .so files, and browser resources next to
-          # the executable at runtime).
-          mkdir -p /opt/palemoon
-          cp -a ./palemoon/. /opt/palemoon/
-          mkdir -p AppDir/bin
-          cp -a ./palemoon/. AppDir/bin/
-
-          if [ -f ./palemoon/browser/chrome/icons/default/default128.png ]; then
-            cp ./palemoon/browser/chrome/icons/default/default128.png ./palemoon.png
-          else
-            cp ./assets/logo44.png ./palemoon.png
-          fi
-
-          cat > palemoon.desktop <<'EOF'
-          [Desktop Entry]
-          Name=Pale Moon
-          Comment=Browse the Web
-          Exec=palemoon %u
-          Icon=palemoon
-          Type=Application
-          Categories=Network;WebBrowser;
-          Terminal=false
-          StartupWMClass=PaleMoon
-          MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
-          EOF
-
-          curl -fsSL \
-            "https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/quick-sharun.sh" \
-            -o ./quick-sharun
-          chmod +x ./quick-sharun
-
-          export APPDIR="$PWD/AppDir"
-          export DEPLOY_OPENGL=1
-          export DEPLOY_PULSE=1
-          export OUTPATH="$PWD/dist"
-          export OUTNAME="PaleMoon-${VERSION}-x86_64.AppImage"
-          export ICON="$PWD/palemoon.png"
-          export DESKTOP="$PWD/palemoon.desktop"
-          export MAIN_BIN=palemoon
-
-          # Only deploy the GTK3 runtime. The bundled gtk2/libmozgtk.so is an
-          # optional legacy plugin that requires GTK2, which is not available
-          # in the Arch build environment and is not needed for GTK3 builds.
-          LD_LIBRARY_PATH=/opt/palemoon ./quick-sharun \
-            /opt/palemoon/palemoon \
-            /opt/palemoon/palemoon-bin \
-            /opt/palemoon/plugin-container \
-            /opt/palemoon/updater \
-            /opt/palemoon/*.so
-
-          # Verify the runtime-critical sibling libraries and resources are
-          # present both next to Palemoon (dlopen lookup) and in AppDir/lib.
-          for lib in ./palemoon/*.so; do
-            name="${lib##*/}"
-            test -f "AppDir/bin/${name}" || {
-              echo "Missing AppDir/bin/${name}" >&2
-              exit 1
-            }
-            find AppDir/lib -name "${name}" -print -quit | grep -q . || {
-              echo "Missing ${name} in AppDir/lib" >&2
-              exit 1
-            }
-          done
-
-          for required in libxul.so liblgpllibs.so libmozsqlite3.so libmozgtk.so palemoon.res; do
-            test -f "AppDir/bin/${required}" || {
-              echo "Missing AppDir/bin/${required}" >&2
-              exit 1
-            }
-          done
-
-          if find ./palemoon -name 'omni.ja' -print -quit | grep -q .; then
-            find AppDir -name 'omni.ja' -print -quit | grep -q . || {
-              echo "Missing omni.ja in AppDir" >&2
-              exit 1
-            }
-          fi
-
-          # Avoid embedding guessed zsync update info for a .zsync asset this
-          # release does not publish; Gear Lever uses the wildcard URL instead.
-          env -u GITHUB_REPOSITORY ./quick-sharun --make-appimage
-
-          APPIMAGE="dist/PaleMoon-${VERSION}-x86_64.AppImage"
-          test -f "$APPIMAGE"
-          chmod +x "$APPIMAGE"
-
-          APPIMAGE_EXTRACT_AND_RUN=1 \
-          APPIMAGE_TARGET_DIR="$PWD/_test-app" \
-            ./quick-sharun --simple-test "$APPIMAGE"
-          rm -rf ./_test-app
-
-          (cd dist && sha256sum "PaleMoon-${VERSION}-x86_64.AppImage" > "PaleMoon-${VERSION}-x86_64.AppImage.sha256")
-
-          GZ_FILE="palemoon-${VERSION}.linux-x86_64-gtk3.tar.gz"
-          xz -dc "$ARCHIVE" | gzip -9 > "dist/${GZ_FILE}"
-          gzip -t "dist/${GZ_FILE}"
-          (cd dist && sha256sum "$GZ_FILE" > "${GZ_FILE}.sha256")
-
-          APPIMAGE_SIZE=$(numfmt --to=iec "$(stat -c%s "$APPIMAGE")")
-          GZ_SIZE=$(numfmt --to=iec "$(stat -c%s "dist/${GZ_FILE}")")
-          {
-            echo "appimage_size=${APPIMAGE_SIZE}"
-            echo "gz_size=${GZ_SIZE}"
-          } >> "$GITHUB_OUTPUT"
-          cat "dist/PaleMoon-${VERSION}-x86_64.AppImage.sha256"
-          cat "dist/${GZ_FILE}.sha256"
+          (cd dist && sha256sum pvpn-next-linux-x86_64 > pvpn-next-linux-x86_64.sha256)
+          BIN_SIZE=$(numfmt --to=iec "$(stat -c%s "$BIN")")
+          echo "bin_size=${BIN_SIZE}" >> "$GITHUB_OUTPUT"
+          cat dist/pvpn-next-linux-x86_64.sha256
 
       - name: Create GitHub Release
-        if: steps.check-release.outputs.exists == 'false'
+        if: steps.check.outputs.skip != 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.version.outputs.version }}
-          APPIMAGE_SIZE: ${{ steps.package.outputs.appimage_size }}
-          GZ_SIZE: ${{ steps.package.outputs.gz_size }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_USED: ${{ steps.clone.outputs.source_used }}
+          FULL_SHA: ${{ steps.check.outputs.full_sha }}
+          RELEASE_TAG: ${{ steps.check.outputs.release_tag }}
+          BIN_SIZE: ${{ steps.build.outputs.bin_size }}
+          COMMIT_SUMMARY: ${{ steps.check.outputs.commit_summary }}
         run: |
-          ASSET="PaleMoon-${VERSION}-x86_64.AppImage"
-          GZ_FILE="palemoon-${VERSION}.linux-x86_64-gtk3.tar.gz"
-          gh release create "v${VERSION}" \
-            "dist/${ASSET}" \
-            "dist/${ASSET}.sha256" \
-            "dist/${GZ_FILE}" \
-            "dist/${GZ_FILE}.sha256" \
+          set -euo pipefail
+          cd upstream
+
+          # Non-prerelease release so both `bin` and `eget` resolve it as latest.
+          gh release create "$RELEASE_TAG" \
+            dist/pvpn-next-linux-x86_64 \
+            dist/pvpn-next-linux-x86_64.sha256 \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Pale Moon ${VERSION}" \
+            --title "PVPN-Next CLI nightly ${RELEASE_TAG}" \
             --notes "$(cat <<EOF
-          Automated release of Pale Moon ${VERSION} for Linux (x86_64, GTK3) as an AnyLinux AppImage and converted GTK3 tarball.
+          Automated nightly build of [PVPN-Next CLI](https://gitlab.com/vpn-next-group/pvpn-next-cli): a standalone single-file Linux \`x86_64\` ELF binary bundling the Python CLI (\`pvpn_cli\`), the Go \`pvpn-engine\` AmneziaWG engine, and \`ciadpi\` (ByeDPI).
 
           ## Downloads
-          - **AnyLinux AppImage**: \`${ASSET}\` (${APPIMAGE_SIZE})
-          - **AppImage checksum**: \`${ASSET}.sha256\`
-          - **Converted GTK3 tarball**: \`${GZ_FILE}\` (${GZ_SIZE})
-          - **Tarball checksum**: \`${GZ_FILE}.sha256\`
+          - **Standalone binary**: \`pvpn-next-linux-x86_64\` (${BIN_SIZE})
+          - **Checksum**: \`pvpn-next-linux-x86_64.sha256\`
 
-          The AppImage is built with [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages) and the zero-dependency uruntime runtime. The tarball is the upstream \`.tar.xz\` archive repacked as \`.tar.gz\`.
+          - Source used: \`${SOURCE_USED}\`
+          - Upstream Commit: ${FULL_SHA}
 
-          Upstream release information: https://palemoon.org
+          ## New upstream commits
+          ${COMMIT_SUMMARY}
 
-          Verify the downloads:
+          ## Install / update
+
           \`\`\`bash
-          sha256sum -c ${ASSET}.sha256
-          sha256sum -c ${GZ_FILE}.sha256
+          # bin
+          bin install -a https://github.com/${GITHUB_REPOSITORY}
+          bin update pvpn-next-linux-x86_64
+
+          # eget
+          eget ${GITHUB_REPOSITORY}
           \`\`\`
 
-          Configure Gear Lever updates with:
-          \`https://github.com/${GITHUB_REPOSITORY}/releases/download/*/PaleMoon-*-x86_64.AppImage\`
+          Verify the download:
+          \`\`\`bash
+          sha256sum -c pvpn-next-linux-x86_64.sha256
+          \`\`\`
+
+          > Linux networking needs \`CAP_NET_ADMIN\`. Install the restricted broker with \`sudo ./pvpn-next-linux-x86_64 install-service --user "\$USER"\` (requires \`iproute2\`); see upstream \`docs/linux-privileged-service.md\`.
           EOF
           )"
 
@@ -298,25 +218,25 @@ jobs:
         run: |
           current_timestamp=$(date -u +"%Y-%m-%d %H:%M:%S UTC")
 
-          if [[ "${{ steps.check-release.outputs.exists }}" == "false" ]]; then
-            release_timestamp=$current_timestamp
-          else
+          if [[ "${{ steps.check.outputs.skip }}" == "true" ]]; then
             release_timestamp=$(grep -oP '(?<=\*\*⏳ Last Released On\*\*: ).*' README.md || echo "unknown")
+          else
+            release_timestamp=$current_timestamp
           fi
 
-          echo "last_run=$current_timestamp" >> $GITHUB_ENV
-          echo "last_release=$release_timestamp" >> $GITHUB_ENV
+          echo "last_run=$current_timestamp" >> "$GITHUB_ENV"
+          echo "last_release=$release_timestamp" >> "$GITHUB_ENV"
 
       - name: Update README with timestamps
         run: |
           sed -i '/^## 📅 Release Status/,/^$/d' README.md
-          echo -e "## 📅 Release Status" >> README.md
-          echo -e "- **⏳ Last Released On**: ${{ env.last_release }}" >> README.md
-          echo -e "- **🔄 Last Run**: ${{ env.last_run }}" >> README.md
+          printf '## 📅 Release Status\n' >> README.md
+          printf -- '- **⏳ Last Released On**: %s\n' "$last_release" >> README.md
+          printf -- '- **🔄 Last Run**: %s\n' "$last_run" >> README.md
 
       - name: Commit and push README update
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
@@ -325,7 +245,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
 
-            if git diff --quiet; then
+            if git diff --quiet README.md; then
               echo "README unchanged, skipping commit."
               exit 0
             fi
@@ -336,8 +256,6 @@ jobs:
             exit 0
           fi
 
-          # Container checkouts may not retain .git metadata; update the file
-          # through the GitHub API instead of relying on a local repository.
           echo "Git metadata unavailable; updating README via GitHub API."
           BRANCH="${BRANCH:-${GITHUB_REF_NAME:-main}}"
           sha=$(gh api "repos/${GITHUB_REPOSITORY}/contents/README.md?ref=${BRANCH}" --jq .sha)
