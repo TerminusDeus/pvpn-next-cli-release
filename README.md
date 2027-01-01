@@ -99,4 +99,4 @@ Source: [SMH01-MOD-NEXT/ProtonVPN-Next-CLI](https://github.com/SMH01-MOD-NEXT/Pr
 
 ## 📅 Release Status
 - **⏳ Last Released On**: 2026-12-31 19:42:00 UTC
-- **🔄 Last Run**: 2026-12-31 19:42:00 UTC
+- **🔄 Last Run**: 2027-01-01 04:39:01 UTC
